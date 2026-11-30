@@ -23,9 +23,12 @@
   var DEEPSEEK_SEARCH_ENDPOINT = 'https://api.deepseek.com/v1/tools/search';
   var DEEPSEEK_MODELS = ['deepseek-flash', 'deepseek-chat', 'deepseek-reasoner'];
   var DEFAULT_DEEPSEEK_MODEL = 'deepseek-flash';
+  var VISION_MODEL = 'deepseek-flash';
+  var MAX_IMAGE_SIDE = 1600;
+  var JPEG_QUALITY = 0.8;
   var PAGES_BASE = 'https://yoreverse2423.github.io/my-agent/';
   var APK_URL = 'downloads/xiaoxuexiji-watch-armeabi-v7a.apk';
-  var APK_VERSION = '0.3.7';
+  var APK_VERSION = '0.3.8';
   var AUTO_UPLOAD_GAP_MS = 5 * 60 * 1000;
   var AUTO_UPLOAD_TICK_MS = 20 * 1000;
   var BRAND_NAME = "Yore's agent";
@@ -46,7 +49,8 @@
     tasksBrowseDate: '',
     archiveDirty: false,
     pushInFlight: false,
-    autoUploadTimer: null
+    autoUploadTimer: null,
+    pendingImage: null
   };
 
   var ASK_TIMEOUT_MS = 90000;
@@ -63,6 +67,7 @@
       tasks: '<path d="M9 6h11M9 12h11M9 18h11" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/><path d="M5 6.5 6.2 7.7 8 5.5M5 12.5 6.2 13.7 8 11.5M5 18.5 6.2 19.7 8 17.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>',
       clear: '<path d="M7 7l10 10M17 7 7 17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"/>',
       send: '<path d="M5 12h12M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>',
+      photo: '<rect x="3.5" y="5.5" width="17" height="13" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.75"/><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.75"/><path d="M8.7 5.5 9.9 3.8h4.2l1.2 1.7" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"/>',
       chev: '<path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>',
       download: '<path d="M12 4v10M8 10l4 4 4-4M5 18h14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>'
     };
@@ -221,10 +226,12 @@
   }
 
   function loadLocal() {
-    state.archive = lsGet(STORAGE_ARCHIVE, null) || emptyArchive();
+    state.archive = sanitizeArchiveImages(lsGet(STORAGE_ARCHIVE, null) || emptyArchive());
     // 无令牌时不把本地任务缓存读进内存，避免后续误渲染。
     state.tasksDoc = hasGhToken() ? (lsGet(STORAGE_TASKS, null) || emptyTasks()) : emptyTasks();
-    state.chat = ensureMsgIds(lsGet(STORAGE_CHAT, []) || []);
+    // Purge any legacy image payload that may already be sitting in localStorage.
+    var rawChat = lsGet(STORAGE_CHAT, []) || [];
+    state.chat = ensureMsgIds(sanitizeChatMessages(rawChat));
     state.chatUi = lsGet(STORAGE_CHAT_UI, null) || { clearedBeforeId: '' };
     var prefs = lsGet(STORAGE_DS_PREFS, {}) || {};
     state.chatSubject = prefs.lastSubject || '综合';
@@ -237,9 +244,12 @@
     if (cleared.length) {
       state.chat = state.chat.filter(function (m) { return cleared.indexOf(chatIdOf(m)) === -1; });
     }
+    // Rewrite the local mirror without any image bytes (also clears stale payloads).
+    if (rawChat.length) saveChat();
   }
 
   function saveArchive() {
+    sanitizeArchiveImages(state.archive);
     state.archive.updatedAt = isoShanghai();
     // keep ~30 days
     if (state.archive.days && state.archive.days.length > 30) {
@@ -319,9 +329,76 @@
     lsSet(STORAGE_TASKS, state.tasksDoc);
   }
 
+  // Images live in memory only. Strip any binary / dataURL payload before it can
+  // reach localStorage, the GitHub archive, or a rendered archive bubble.
+  function stripImagePayload(msg) {
+    if (!msg || typeof msg !== 'object') return msg;
+    var out = {};
+    Object.keys(msg).forEach(function (k) {
+      if (k === 'imageData' || k === 'image' || k === 'imageUrl' || k === 'previewUrl') return;
+      var v = msg[k];
+      if (typeof v === 'string' && /^data:image\//i.test(v)) return;
+      out[k] = v;
+    });
+    return out;
+  }
+
+  function sanitizeChatText(text) {
+    var s = String(text == null ? '' : text)
+      .replace(/data:image\/[^;,]+;base64,[A-Za-z0-9+/=\s]+/gi, '');
+    // A runaway legacy base64 blob should never be persisted or uploaded as text.
+    if (s.length > 20000) s = s.slice(0, 20000) + '…';
+    return s;
+  }
+
+  // Legacy / future messages could store an array of text + image_url parts.
+  // Persist only the text parts, never the binary payload.
+  function sanitizeChatContent(content) {
+    if (Array.isArray(content)) {
+      var texts = [];
+      content.forEach(function (part) {
+        if (!part) return;
+        if (typeof part === 'string') { texts.push(part); return; }
+        if (part.type === 'image_url' || part.image_url) return;
+        if (typeof part.text === 'string') texts.push(part.text);
+      });
+      return sanitizeChatText(texts.join('\n'));
+    }
+    return sanitizeChatText(content);
+  }
+
+  function sanitizeChatMessages(list) {
+    return (Array.isArray(list) ? list : []).map(function (m) {
+      var s = stripImagePayload(m);
+      if (s && s.content != null) s.content = sanitizeChatContent(s.content);
+      if (m && (m.imageData || m.hasImage)) s.hasImage = true;
+      return s;
+    });
+  }
+
+  function sanitizeArchiveImages(archive) {
+    if (!archive || typeof archive !== 'object') return archive;
+    ((archive.days) || []).forEach(function (d) {
+      if (!d || !Array.isArray(d.chats)) return;
+      d.chats = d.chats.map(function (c) {
+        var s = stripImagePayload(c);
+        if (s && s.content != null) s.content = sanitizeChatContent(s.content);
+        return s;
+      });
+    });
+    return archive;
+  }
+
+  function plainChatText(text) {
+    return String(text == null ? '' : text)
+      .replace(/（附了图）/g, '')
+      .replace(/\s+$/, '')
+      .trim();
+  }
+
   function saveChat() {
     // Keep a generous local mirror; archive.days[].chats is the upload source of truth.
-    lsSet(STORAGE_CHAT, ensureMsgIds(state.chat).slice(-400));
+    lsSet(STORAGE_CHAT, sanitizeChatMessages(ensureMsgIds(state.chat).slice(-400)));
   }
 
   function saveChatUi() {
@@ -355,13 +432,22 @@
     for (var i = 0; i < day.chats.length; i++) {
       if (day.chats[i] && day.chats[i].id === msg.id) { exists = true; break; }
     }
-    if (!exists) day.chats.push({
-      id: msg.id,
-      role: msg.role,
-      content: msg.content,
-      subject: msg.subject || '',
-      at: msg.at
-    });
+    if (!exists) {
+      var hasImage = !!(msg.hasImage || msg.imageData);
+      var archivedContent = String(msg.content == null ? '' : msg.content);
+      if (hasImage && archivedContent.indexOf('（附了图）') === -1) {
+        archivedContent = archivedContent ? archivedContent.replace(/\s+$/, '') + '\n（附了图）' : '（附了图）';
+      }
+      var archivedMsg = {
+        id: msg.id,
+        role: msg.role,
+        content: archivedContent,
+        subject: msg.subject || '',
+        at: msg.at
+      };
+      if (hasImage) archivedMsg.hasImage = true;
+      day.chats.push(archivedMsg);
+    }
     // keep last ~200 per day in archive
     if (day.chats.length > 200) day.chats = day.chats.slice(-200);
     saveArchive();
@@ -507,12 +593,12 @@
     });
     // Single-sided days never went through the union branch; purge them too.
     var days = Object.keys(map).sort().map(function (k) { return applyClearedFilter(map[k]); });
-    return {
+    return sanitizeArchiveImages({
       schemaVersion: 1,
       timezone: 'Asia/Shanghai',
       updatedAt: isoShanghai(),
       days: days.slice(-30)
-    };
+    });
   }
 
   function chatIdOf(c) {
@@ -645,8 +731,11 @@
         map[id] = c;
         order.push(id);
       } else {
-        // prefer longer content if same id clash
+        // Prefer longer content if same id clash, but never let an archive copy
+        // (which has no binary) erase an in-memory message that still has its image.
         var cur = map[id];
+        if (cur.imageData && !c.imageData) return;
+        if (c.imageData && !cur.imageData) { map[id] = c; return; }
         if (String(c.content || '').length > String(cur.content || '').length) map[id] = c;
       }
     }
@@ -754,7 +843,7 @@
         if (got.status === 401 || got.status === 403) throw new Error('令牌无效或没有 Contents 写权限');
         throw new Error('读取远程存档失败 HTTP ' + got.status);
       }
-      var merged = mergeArchiveDays(remote, state.archive || emptyArchive());
+      var merged = sanitizeArchiveImages(mergeArchiveDays(remote, state.archive || emptyArchive()));
       state.archive = merged;
       saveArchive();
       // The PUT payload may have dropped chats; drop the matching UI bubbles too.
@@ -970,7 +1059,29 @@
       '\n\n（未检索到网页来源，以上为模型直接回答。）';
   }
 
-  function buildChatApiMessages(question, subject, searchResults) {
+  var PHOTO_QUESTION_FALLBACK = '请认清这张照片里的题目并解答，写出关键步骤。';
+
+  function userContentWithImage(text, imageDataUrl) {
+    var parts = [];
+    var trimmed = String(text == null ? '' : text).trim();
+    parts.push({ type: 'text', text: trimmed || PHOTO_QUESTION_FALLBACK });
+    parts.push({ type: 'image_url', image_url: { url: String(imageDataUrl) } });
+    return parts;
+  }
+
+  function messagesContainImage(messages) {
+    for (var i = 0; i < (messages || []).length; i++) {
+      var c = messages[i] && messages[i].content;
+      if (Array.isArray(c)) {
+        for (var j = 0; j < c.length; j++) {
+          if (c[j] && c[j].type === 'image_url') return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function buildChatApiMessages(question, subject, searchResults, imageDataUrl) {
     var results = Array.isArray(searchResults) ? searchResults : [];
     var lastUser = results.length ? buildSearchUserContent(question, results) : String(question || '');
     var history = visibleChatMessages();
@@ -980,14 +1091,19 @@
       var m = history[i];
       if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue;
       var text = String(m.content || '').trim();
-      if (!text) continue;
-      prior.push({ role: m.role, content: text });
+      // Only user messages carry images; assistant stays text-only.
+      var image = m.role === 'user' && m.imageData ? String(m.imageData) : '';
+      if (!text && !image) continue;
+      prior.push({ role: m.role, content: text, imageData: image });
     }
     // The current question is already in the visible log; drop it and re-add below
-    // (search mode may wrap it with retrieved sources).
+    // (search mode may wrap it with retrieved sources). Compare plain text, and
+    // ignore the archive-only trailing 「（附了图）」 marker.
     if (prior.length && prior[prior.length - 1].role === 'user') {
-      var last = prior[prior.length - 1].content;
-      if (last === String(question || '') || last === lastUser) prior.pop();
+      var lastEntry = prior[prior.length - 1];
+      var last = plainChatText(lastEntry.content);
+      var qPlain = plainChatText(question);
+      if (last === qPlain || lastEntry.content === lastUser || !last || lastEntry.imageData) prior.pop();
     }
 
     var MAX_PRIOR = 16;
@@ -1004,20 +1120,38 @@
     if (kept.length && kept[0].role === 'assistant') kept.shift();
 
     var messages = [{ role: 'system', content: systemPrompt(subject) }];
-    for (i = 0; i < kept.length; i++) messages.push(kept[i]);
-    messages.push({ role: 'user', content: lastUser });
+    for (i = 0; i < kept.length; i++) {
+      var p = kept[i];
+      if (p.imageData) {
+        messages.push({ role: p.role, content: userContentWithImage(p.content, p.imageData) });
+      } else {
+        messages.push({ role: p.role, content: p.content });
+      }
+    }
+    if (imageDataUrl) {
+      messages.push({ role: 'user', content: userContentWithImage(lastUser, imageDataUrl) });
+    } else {
+      messages.push({ role: 'user', content: lastUser });
+    }
     return messages;
   }
 
-  function askDeepseek(question, subject, searchResults) {
+  function askDeepseek(question, subject, searchResults, imageDataUrl) {
     var key = dsKey();
     if (!key) return Promise.reject(new Error('请先在设置里填写 DeepSeek API Key'));
     var model = dsModel();
     var searched = Array.isArray(searchResults);
     var results = searched ? searchResults : [];
+    var messages = buildChatApiMessages(question, subject, searchResults, imageDataUrl);
+    var hasImage = !!imageDataUrl || messagesContainImage(messages);
+    if (hasImage && model !== VISION_MODEL) {
+      model = VISION_MODEL;
+      toast('带图提问已改用 ' + VISION_MODEL);
+      if ($('chat-status')) setStatus('chat-status', 'busy', '带图提问已改用 ' + VISION_MODEL);
+    }
     var bodyObj = {
       model: model,
-      messages: buildChatApiMessages(question, subject, searchResults)
+      messages: messages
     };
     if (model !== 'deepseek-reasoner') bodyObj.temperature = results.length ? 0.3 : 0.4;
 
@@ -1474,6 +1608,112 @@
     }
   }
 
+  function compressImageFile(file) {
+    return new Promise(function (resolve, reject) {
+      if (!file) {
+        reject(new Error('请选择图片文件'));
+        return;
+      }
+      var type = String(file.type || '').toLowerCase();
+      var isImageType = /^image\//.test(type);
+      // Some gallery/camera providers report an empty or generic type.
+      var isUnknownType = type === '' || type === 'application/octet-stream';
+      var name = String(file.name || '');
+      var isImageExt = /\.(jpe?g|png|gif|webp|heic|heif)$/i.test(name);
+      if (!isImageType && !(isUnknownType && isImageExt)) {
+        reject(new Error('请选择图片文件'));
+        return;
+      }
+      var reader = new FileReader();
+      reader.onerror = function () { reject(new Error('读取图片失败')); };
+      reader.onload = function () {
+        var img = new Image();
+        img.onerror = function () { reject(new Error('无法识别这张图片')); };
+        img.onload = function () {
+          try {
+            var w = img.naturalWidth || img.width;
+            var h = img.naturalHeight || img.height;
+            if (!w || !h) throw new Error('图片尺寸无效');
+            var scale = Math.min(1, MAX_IMAGE_SIDE / Math.max(w, h));
+            var tw = Math.max(1, Math.round(w * scale));
+            var th = Math.max(1, Math.round(h * scale));
+            var canvas = document.createElement('canvas');
+            var dataUrl = '';
+            // The native Binder bridge is around 1MB; re-encode smaller if needed.
+            for (var pass = 0; pass < 5; pass++) {
+              canvas.width = tw;
+              canvas.height = th;
+              var ctx = canvas.getContext('2d');
+              if (!ctx) throw new Error('当前设备无法处理图片');
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, tw, th);
+              ctx.drawImage(img, 0, 0, tw, th);
+              dataUrl = canvas.toDataURL('image/jpeg', JPEG_QUALITY);
+              if (!/^data:image\/jpeg;base64,/i.test(dataUrl)) throw new Error('图片编码失败');
+              if (dataUrl.length <= 900000 || Math.max(tw, th) <= 480) break;
+              tw = Math.max(1, Math.round(tw * 0.75));
+              th = Math.max(1, Math.round(th * 0.75));
+            }
+            resolve({
+              dataUrl: dataUrl,
+              name: String(file.name || '题目照片'),
+              width: tw,
+              height: th
+            });
+          } catch (e) {
+            reject(e);
+          }
+        };
+        img.src = String(reader.result || '');
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function syncPhotoPreview() {
+    var bar = $('chat-photo-preview');
+    if (!bar) return;
+    var p = state.pendingImage;
+    if (!p || !p.dataUrl) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    var thumb = $('chat-photo-thumb');
+    if (thumb) thumb.src = p.dataUrl;
+    var name = $('chat-photo-name');
+    if (name) name.textContent = p.name ? '已附照片 · ' + p.name : '已附照片';
+  }
+
+  function onPickChatPhoto() {
+    var input = $('chat-photo-input');
+    if (!input) {
+      toast('当前环境无法选择图片');
+      return;
+    }
+    try { input.value = ''; } catch (e) {}
+    input.click();
+  }
+
+  function onChatPhotoChosen(ev) {
+    var file = ev && ev.target && ev.target.files && ev.target.files[0];
+    if (!file) return;
+    toast('正在处理照片…');
+    compressImageFile(file).then(function (picked) {
+      state.pendingImage = picked;
+      syncPhotoPreview();
+      toast('已附题目照片');
+    }).catch(function (err) {
+      toast((err && err.message) ? err.message : '图片处理失败，请换一张');
+    });
+  }
+
+  function onRemoveChatPhoto() {
+    state.pendingImage = null;
+    syncPhotoPreview();
+    toast('已取消照片');
+  }
+
   function renderChat() {
     var root = $('view-chat');
     if (!root) return;
@@ -1483,11 +1723,26 @@
         return '<div class="bubble system" data-id="' + escapeAttr(m.id || '') + '">' + escapeHtml(m.content) + '</div>';
       }
       var cls = m.role === 'user' ? 'user' : 'assistant';
-      var body = m.role === 'assistant' ? renderRich(m.content) : escapeHtml(m.content).replace(/\n/g, '<br>');
+      var body;
+      if (m.role === 'assistant') {
+        body = renderRich(m.content);
+      } else {
+        var text = String(m.content == null ? '' : m.content);
+        var hasPhoto = !!(m.hasImage || text.indexOf('（附了图）') !== -1);
+        // Archive copies carry the marker in text; show it as a compact badge instead.
+        var visibleText = text.replace(/\s*（附了图）\s*$/, '');
+        var textHtml = visibleText ? escapeHtml(visibleText).replace(/\n/g, '<br>') : '';
+        if (m.imageData) {
+          body = '<img class="bubble-photo" src="' + escapeAttr(m.imageData) + '" alt="题目照片">' + textHtml;
+        } else {
+          body = textHtml + (hasPhoto ? '<span class="bubble-photo-badge">附了图</span>' : '');
+        }
+        if (!body) body = '<span class="bubble-photo-badge">附了图</span>';
+      }
       return '<div class="bubble ' + cls + '" data-id="' + escapeAttr(m.id || '') + '"><div class="bubble-inner">' + body + '</div></div>';
     }).join('');
     if (!log) {
-      log = '<div class="bubble system">在底部输入问题后发送。同一道题可以接着追问，模型会带上当前屏幕里的对话。清屏后开始新对话；完整记录仍会保存并上传。</div>';
+      log = '<div class="bubble system">在底部输入问题后发送；也可以只发题目照片，或照片+文字。同一道题可以接着追问，模型会带上当前屏幕里的对话。清屏后开始新对话；完整记录仍会保存并上传。</div>';
     }
     if (state.busy) {
       log += '<div class="bubble system is-thinking" id="bubble-thinking">正在思考，等待回复<span class="dots"></span></div>';
@@ -1507,8 +1762,15 @@
           '</span>' +
         '</div>' +
         '<div class="chat-composer" id="chat-composer">' +
+          '<div class="chat-photo-preview" id="chat-photo-preview" hidden>' +
+            '<img class="chat-photo-thumb" id="chat-photo-thumb" alt="待发送题目照片">' +
+            '<span class="chat-photo-name" id="chat-photo-name">已附照片</span>' +
+            '<button type="button" class="chat-photo-remove" id="btn-chat-photo-remove" title="取消照片" aria-label="取消照片">' + svgIcon('clear') + '</button>' +
+          '</div>' +
           '<button type="button" class="chat-clear-btn" id="btn-chat-clear" title="清屏（开始新对话，完整记录仍保留）" aria-label="清屏">' + svgIcon('clear') + '</button>' +
-          '<input class="chat-input" id="chat-input" type="text" enterkeyhint="send" autocomplete="off" placeholder="把题干或疑问写在这里…">' +
+          '<button type="button" class="chat-photo-btn" id="btn-chat-photo" title="添加题目照片（相册或拍照）" aria-label="添加题目照片（相册或拍照）">' + svgIcon('photo') + '</button>' +
+          '<input class="chat-input" id="chat-input" type="text" enterkeyhint="send" autocomplete="off" placeholder="写问题，或先附题目照片…">' +
+          '<input class="chat-photo-input" id="chat-photo-input" type="file" accept="image/*" hidden>' +
           '<button type="button" class="chat-send" id="btn-ask">发送</button>' +
         '</div>' +
       '</div>';
@@ -1516,6 +1778,10 @@
     $('btn-ask').addEventListener('click', onAsk);
     $('btn-chat-clear').addEventListener('click', onClearChatUi);
     $('btn-search-toggle').addEventListener('click', onToggleSearch);
+    $('btn-chat-photo').addEventListener('click', onPickChatPhoto);
+    $('btn-chat-photo-remove').addEventListener('click', onRemoveChatPhoto);
+    $('chat-photo-input').addEventListener('change', onChatPhotoChosen);
+    syncPhotoPreview();
     var input = $('chat-input');
     if (input) {
       input.addEventListener('keydown', function (ev) {
@@ -1567,16 +1833,33 @@
   function onAsk() {
     var input = $('chat-input');
     var q = ((input && input.value) || '').trim();
-    if (!q) { toast('先写问题'); return; }
+    var imageData = state.pendingImage && state.pendingImage.dataUrl
+      ? String(state.pendingImage.dataUrl)
+      : '';
+    if (!q && !imageData) { toast('先写问题或附上题目照片'); return; }
     if (state.busy) return;
     var subject = state.chatSubject || '综合';
     var useSearch = searchEnabled();
+    var switchedToVision = !!imageData && dsModel() !== VISION_MODEL;
     state.busy = true;
     if (input) input.value = '';
-    appendChatMessage({ role: 'user', content: q, subject: subject });
+    state.pendingImage = null;
+    appendChatMessage({
+      role: 'user',
+      content: q,
+      subject: subject,
+      hasImage: !!imageData,
+      imageData: imageData || undefined
+    });
     renderChat();
-    setChatWaiting(true, useSearch ? '正在搜索' : '正在思考，等待 DeepSeek 回复');
+    var waitDetail = useSearch ? '正在搜索' : '正在思考，等待 DeepSeek 回复';
+    if (switchedToVision) waitDetail = '带图提问已改用 ' + VISION_MODEL + '，' + waitDetail;
+    setChatWaiting(true, waitDetail);
+    if (switchedToVision) toast('带图提问已改用 ' + VISION_MODEL);
     if ($('btn-ask')) $('btn-ask').disabled = true;
+
+    var askText = q || PHOTO_QUESTION_FALLBACK;
+    var searchQuery = q || '请根据题目照片解题';
 
     var finished = false;
     function finishOk(ans) {
@@ -1607,7 +1890,7 @@
     }, totalMs);
 
     var searched = useSearch
-      ? searchWeb(q).catch(function (e) {
+      ? searchWeb(searchQuery).catch(function (e) {
           return { results: [], error: (e && e.message) ? e.message : String(e || '搜索失败') };
         })
       : Promise.resolve({ results: null, error: '' });
@@ -1624,7 +1907,7 @@
           toast(msg);
         }
       }
-      return askDeepseek(q, subject, results);
+      return askDeepseek(askText, subject, results, imageData);
     }).then(function (ans) {
       if (ans != null) finishOk(ans);
     }).catch(finishErr);
@@ -1818,6 +2101,7 @@
 
     var dsBody =
       '<p class="muted">密钥只保存在本机。问答页发送后会显示等待状态。</p>' +
+      '<p class="muted">拍照搜题和带图提问使用 <strong>' + VISION_MODEL + '</strong>（支持视觉）；若当前选了其他模型，带图时会自动改用 ' + VISION_MODEL + '，以免图片被丢掉。</p>' +
       '<div class="field"><label>API Key</label>' + secretFieldHtml('ds-key', key ? '已保存（输入新值可覆盖）' : 'sk-…') + '</div>' +
       '<div class="field"><label>模型</label><select id="ds-model">' + modelOpts + '</select></div>' +
       '<div class="btn-row">' +

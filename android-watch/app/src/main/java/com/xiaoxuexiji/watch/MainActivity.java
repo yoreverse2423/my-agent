@@ -647,9 +647,21 @@ public class MainActivity extends Activity {
             }
             filePathCallback = callback;
 
+            // Prefer the MIME types the page asked for (e.g. image/*), fall back
+            // to images so the picker only shows photos when possible.
+            String acceptType = "image/*";
+            String[] acceptTypes = params != null ? params.getAcceptTypes() : null;
+            if (acceptTypes != null) {
+                for (String candidate : acceptTypes) {
+                    if (candidate != null && !candidate.trim().isEmpty()) {
+                        acceptType = candidate.trim();
+                        break;
+                    }
+                }
+            }
             Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
-            intent.setType("*/*");
+            intent.setType(acceptType);
             try {
                 startActivityForResult(Intent.createChooser(intent, "选择文件"),
                         FILE_CHOOSER_REQUEST);
